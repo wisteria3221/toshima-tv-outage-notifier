@@ -347,7 +347,7 @@ def main() -> int:
         skipped_count = 0
         failed_outage_ids: list[str] = []
         # 魚拓の対象（通知結果が「送信」または「スキップ」の件）。ループ中は通知だけを
-        # 行い、魚拓はすべての通知が終わってからまとめて取る（下記 7 を参照）
+        # 行い、魚拓はすべての通知が終わってからまとめて取る（下記 8 を参照）
         archive_targets: list[_PendingNotification] = []
 
         notifier = XNotifier()
@@ -437,7 +437,9 @@ def main() -> int:
         try:
             state_manager.save_state()
         except OSError:
-            logger.exception("魚拓の記録を状態ファイルに保存できませんでした")
+            logger.exception(
+                "魚拓の記録・リプライのカウンタを状態ファイルに保存できませんでした"
+            )
 
         # 11. 通知失敗があればエラー終了する
         # GitHub Actions のジョブが失敗するため、サイレントな取りこぼしを防ぐ。

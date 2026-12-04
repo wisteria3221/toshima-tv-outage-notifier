@@ -665,7 +665,7 @@ class TestArchiveIntegration:
             assert main() == 0
 
         assert calls == 2
-        assert "魚拓の記録を状態ファイルに保存できませんでした" in [
+        assert "魚拓の記録・リプライのカウンタを状態ファイルに保存できませんでした" in [
             r.getMessage() for r in caplog.records
         ]
         stored = _read_state(state_file)["outages"][sample_outage.id]
@@ -814,9 +814,15 @@ class TestArchiveReply:
             r.levelno >= logging.WARNING and "リプライ" in r.getMessage()
             for r in caplog.records
         )
+        archiver.archive.assert_called_once()
+        assert any(
+            r.levelno == logging.INFO
+            and "投稿制限のため魚拓のリプライをスキップしました" in r.getMessage()
+            for r in caplog.records
+        )
 
     def test_no_reply_when_reduced_ratio_reached(
-        self, mocker, state_file, fetch, archiver, sample_outage
+        self, mocker, state_file, fetch, archiver, sample_outage, caplog
     ):
         """通知で 90% に達したら、ステータス変更と同じ扱いでリプライを出さないこと"""
         count = int(MONTHLY_TWEET_LIMIT * 0.90) - 1
@@ -825,12 +831,19 @@ class TestArchiveReply:
         post = _posting(mocker, ["111"])
         archiver.archive.side_effect = _archived
 
-        assert main() == 0
+        with caplog.at_level(logging.INFO):
+            assert main() == 0
 
         assert post.call_count == 1
         assert (
             _read_state(state_file)["stats"]["total_notifications_this_month"]
             == count + 1
+        )
+        archiver.archive.assert_called_once()
+        assert any(
+            r.levelno == logging.INFO
+            and "投稿制限のため魚拓のリプライをスキップしました" in r.getMessage()
+            for r in caplog.records
         )
 
     def test_no_reply_without_tweet_id(
