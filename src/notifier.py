@@ -85,6 +85,8 @@ class XNotifier:
     def __init__(self):
         """初期化"""
         self.client: tweepy.Client | None = None
+        # 直近の _post_tweet() で実際に投稿できたツイートの ID（魚拓リプライの宛先）
+        self.last_tweet_id: str | None = None
 
         if not DRY_RUN:
             self.client = self._create_client()
@@ -307,15 +309,37 @@ class XNotifier:
         )
         return truncated
 
-    def _post_tweet(self, message: str) -> bool:
-        """ツイートを投稿
+    def reply_with_archive(self, tweet_id: str, archive_url: str) -> bool:
+        """魚拓 URL を元ツイートへのリプライとして投稿
 
         Args:
-            message: 投稿するメッセージ
+            tweet_id: リプライ先のツイート ID
+            archive_url: 魚拓（Wayback Machine）の URL
 
         Returns:
             投稿成功時True
         """
+        message = f"魚拓（元ページが削除された場合はこちら）: {archive_url}"
+        return self._post_tweet(message, in_reply_to_tweet_id=tweet_id)
+
+    def _post_tweet(
+        self, message: str, in_reply_to_tweet_id: str | None = None
+    ) -> bool:
+        """ツイートを投稿
+
+        投稿できたツイートの ID は last_tweet_id に入る。DRY RUN・失敗・
+        duplicate（ID 不明）では None になる（前回の ID が残ると別のツイートへ
+        リプライしてしまうため、冒頭で必ず消す）。
+
+        Args:
+            message: 投稿するメッセージ
+            in_reply_to_tweet_id: リプライ先のツイート ID（None なら通常の投稿）
+
+        Returns:
+            投稿成功時True
+        """
+        self.last_tweet_id = None
+
         if DRY_RUN:
             logger.info(f"[DRY RUN] ツイートをスキップ:\n{message}")
             return True
@@ -325,9 +349,16 @@ class XNotifier:
             return False
 
         try:
-            response = self.client.create_tweet(text=message)
-            tweet_id = response.data.get("id") if response.data else "unknown"
-            logger.info(f"ツイートを投稿しました: ID={tweet_id}")
+            if in_reply_to_tweet_id:
+                response = self.client.create_tweet(
+                    text=message, in_reply_to_tweet_id=in_reply_to_tweet_id
+                )
+            else:
+                response = self.client.create_tweet(text=message)
+            tweet_id = response.data.get("id") if response.data else None
+            if tweet_id is not None:
+                self.last_tweet_id = str(tweet_id)
+            logger.info(f"ツイートを投稿しました: ID={tweet_id or 'unknown'}")
             return True
 
         except tweepy.Forbidden as e:

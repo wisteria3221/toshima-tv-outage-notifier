@@ -117,4 +117,5 @@ def notifier():
     """
     instance = XNotifier.__new__(XNotifier)
     instance.client = None
+    instance.last_tweet_id = None
     return instance

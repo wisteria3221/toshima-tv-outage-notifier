@@ -375,6 +375,74 @@ class TestPostTweetErrors:
         assert notifier._post_tweet("hello") is False
 
 
+class TestLastTweetId:
+    """直近に投稿したツイート ID の保持のテスト"""
+
+    def test_success_sets_last_tweet_id(self, mocker, notifier):
+        """投稿に成功したらツイート ID を保持すること"""
+        mocker.patch("src.notifier.DRY_RUN", False)
+        notifier.client = mocker.Mock()
+        notifier.client.create_tweet.return_value = mocker.Mock(data={"id": "111"})
+        assert notifier._post_tweet("hello") is True
+        assert notifier.last_tweet_id == "111"
+
+    def test_failure_after_success_clears_last_tweet_id(self, mocker, notifier):
+        """前回の ID が残ると別のツイートにリプライしてしまう"""
+        mocker.patch("src.notifier.DRY_RUN", False)
+        notifier.client = mocker.Mock()
+        notifier.client.create_tweet.side_effect = [
+            mocker.Mock(data={"id": "111"}),
+            tweepy.TweepyException("api error"),
+        ]
+        notifier._post_tweet("first")
+        assert notifier._post_tweet("second") is False
+        assert notifier.last_tweet_id is None
+
+    def test_duplicate_clears_last_tweet_id(self, mocker, notifier):
+        """duplicate は成功扱いだが ID が分からないので None になること"""
+        mocker.patch("src.notifier.DRY_RUN", False)
+        notifier.client = mocker.Mock()
+        notifier.client.create_tweet.side_effect = [
+            mocker.Mock(data={"id": "111"}),
+            _forbidden("You are not allowed to create a Tweet with duplicate content."),
+        ]
+        notifier._post_tweet("first")
+        assert notifier._post_tweet("second") is True
+        assert notifier.last_tweet_id is None
+
+    def test_dry_run_leaves_last_tweet_id_none(self, mocker, sample_outage):
+        """DRY RUN では ID が None のままであること"""
+        mocker.patch("src.notifier.DRY_RUN", True)
+        notifier = XNotifier()
+        notifier.notify_new_outage(sample_outage)
+        assert notifier.last_tweet_id is None
+
+
+class TestReplyWithArchive:
+    """魚拓 URL のリプライ投稿のテスト"""
+
+    def test_posts_reply_to_given_tweet(self, mocker, notifier):
+        """指定したツイートへのリプライとして魚拓 URL を投稿すること"""
+        mocker.patch("src.notifier.DRY_RUN", False)
+        notifier.client = mocker.Mock()
+        notifier.client.create_tweet.return_value = mocker.Mock(data={"id": "222"})
+        url = "https://web.archive.org/web/20261113010726/https://www.toshima.co.jp/trouble/detail/123"
+        assert notifier.reply_with_archive("111", url) is True
+        notifier.client.create_tweet.assert_called_once_with(
+            text=f"魚拓（元ページが削除された場合はこちら）: {url}",
+            in_reply_to_tweet_id="111",
+        )
+
+    def test_reply_failure_returns_false(self, mocker, notifier):
+        """通信エラーでも例外を伝播せず False を返すこと"""
+        mocker.patch("src.notifier.DRY_RUN", False)
+        notifier.client = mocker.Mock()
+        notifier.client.create_tweet.side_effect = requests.exceptions.ConnectionError(
+            "network down"
+        )
+        assert notifier.reply_with_archive("111", "https://example.com/a") is False
+
+
 class TestXNotifierDryRun:
     """DRY_RUN モードでの通知テスト"""
 
