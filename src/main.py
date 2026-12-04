@@ -52,6 +52,10 @@ class _PendingNotification:
     url: str  # 魚拓の対象（詳細ページ URL。通知本文の「詳細:」行と同じ）
     label: str  # ログ用の種別名（「新規障害」「ステータス変更」）
     description: str  # ログ用の対象の説明（タイトル、旧→新ステータスなど）
+    # 通知で投稿したツイートの ID（魚拓のリプライ先）。スキップ・DRY RUN・
+    # 403 duplicate で成功扱いにした件など、ID が分からなければ None
+    tweet_id: str | None = None
+    archive_url: str | None = None  # 取得できた魚拓の公開 URL（失敗なら None）
 
 
 def _pending_notifications(
@@ -196,6 +200,7 @@ def _archive_outages(
                     failure_count += 1
                     continue
                 state_manager.record_archive(item.outage_id, item.status, archived_url)
+                item.archive_url = archived_url
                 success_count += 1
                 logger.info(f"魚拓を取得しました: {item.description} -> {archived_url}")
     except Exception:
@@ -207,6 +212,61 @@ def _archive_outages(
         # まだ成功していない件をすべて失敗として数える
         failure_count = len(targets) - success_count
     return success_count, failure_count
+
+
+def _reply_with_archives(
+    state_manager: StateManager,
+    notifier: XNotifier,
+    targets: list[_PendingNotification],
+) -> tuple[int, int]:
+    """取得できた魚拓の URL を、同じ実行で投稿した元ツイートへのリプライで示す
+
+    ツイート ID と魚拓 URL の両方がある件だけを対象にする。リプライも月間カウンタに
+    数え、通知と同じく 1 件ごとに上限と 90% 到達時の絞り込み（ステータス変更と同じ扱い）
+    を判定する。絞り込みに当たった件は INFO を出して出さない（失敗には数えない）。
+    ベストエフォートなので、失敗・例外は WARNING に出すだけで再試行せず、終了コード・
+    通知済みマーク・failed_outage_ids には反映しない。
+
+    Args:
+        state_manager: 状態マネージャ（月間カウンタの判定と加算）
+        notifier: 投稿に使う通知クラス
+        targets: 魚拓の対象だった作業単位
+
+    Returns:
+        (投稿件数, 失敗件数)
+    """
+    posted_count = 0
+    failure_count = 0
+    for item in targets:
+        if item.tweet_id is None or item.archive_url is None:
+            continue
+        if not can_send_notification(state_manager) or not should_notify_change(
+            state_manager, "status_change"
+        ):
+            logger.info(
+                f"投稿制限のため魚拓のリプライをスキップしました: {item.description}"
+            )
+            continue
+        try:
+            replied = notifier.reply_with_archive(item.tweet_id, item.archive_url)
+        except Exception:
+            # tweepy は接続エラーを requests の例外のまま投げる。リプライは
+            # ベストエフォートなので、この件だけ失敗にして次の件へ進む
+            logger.warning(
+                f"魚拓のリプライで予期しない例外が発生しました: {item.description}",
+                exc_info=True,
+            )
+            replied = False
+        else:
+            if not replied:
+                logger.warning(f"魚拓のリプライに失敗しました: {item.description}")
+        if not replied:
+            failure_count += 1
+            continue
+        state_manager.increment_notification_count()
+        posted_count += 1
+        logger.info(f"魚拓をリプライしました: {item.description}")
+    return posted_count, failure_count
 
 
 def main() -> int:
@@ -290,7 +350,8 @@ def main() -> int:
         # 行い、魚拓はすべての通知が終わってからまとめて取る（下記 7 を参照）
         archive_targets: list[_PendingNotification] = []
 
-        for item in _pending_notifications(changes, XNotifier()):
+        notifier = XNotifier()
+        for item in _pending_notifications(changes, notifier):
             result = _process_notification(
                 state_manager,
                 item.change_type,
@@ -299,6 +360,8 @@ def main() -> int:
                 item.status,
             )
             if result == "sent":
+                # 次の件の投稿で上書きされる前に、魚拓のリプライ先として控える
+                item.tweet_id = notifier.last_tweet_id
                 sent_count += 1
                 logger.info(f"{item.label}を通知しました: {item.description}")
             elif result == "failed":
@@ -330,7 +393,7 @@ def main() -> int:
         state_manager.save_state()
 
         # 8. 詳細ページの魚拓を取る
-        # 順序は「通知ループ → 巻き戻し → 保存 → 魚拓 → 保存」。
+        # 順序は「通知ループ → 巻き戻し → 保存 → 魚拓 → リプライ → 保存」。
         # - 通知の後に回すのは速報性のため: 魚拓は 1 件あたり最大 WAYBACK_TIMEOUT 秒
         #   かかるので、通知の前や合間に挟むとツイートがその分遅れる
         # - 「失敗」の件を対象にしないのは、巻き戻しで state から外れて次回実行で
@@ -349,16 +412,34 @@ def main() -> int:
             else:
                 logger.info(archive_summary)
 
-        # 9. 魚拓の記録を保存する（記録が無ければ dirty でないので書き込みはスキップされる）
-        # 通知済みの状態は手順 7 で保存済みで、ここで書くのは魚拓の記録だけ。魚拓は
-        # ベストエフォートなので、書き込みに失敗しても終了コードを変えない（save_state は
-        # 一時ファイルから差し替えるので、失敗しても手順 7 の内容がそのまま残る）
+        # 9. 取得できた魚拓を元ツイートへのリプライで示す
+        # 魚拓と同じくベストエフォートで、結果は終了コード・通知済みマーク・
+        # failed_outage_ids に反映しない。リプライも月間カウンタに数える
+        replied_count, reply_failed_count = _reply_with_archives(
+            state_manager, notifier, archive_targets
+        )
+        if replied_count or reply_failed_count:
+            reply_summary = (
+                f"魚拓のリプライを {replied_count} 件投稿、{reply_failed_count} 件失敗"
+            )
+            if reply_failed_count:
+                logger.warning(reply_summary)
+            else:
+                logger.info(reply_summary)
+
+        # 10. 魚拓の記録とリプライのカウンタを保存する
+        # （どちらも無ければ dirty でないので書き込みはスキップされる）
+        # 通知済みの状態は手順 7 で保存済みで、ここで書くのは魚拓の記録とリプライの
+        # カウンタだけ。どちらもベストエフォートなので、書き込みに失敗しても終了コードを
+        # 変えない（save_state は一時ファイルから差し替えるので、失敗しても手順 7 の内容が
+        # そのまま残る）。リプライ済みのカウンタが失われても、最悪で月数件の過少計上に
+        # なるだけで、ツイート ID は state に保存しないので二重投稿にはならない
         try:
             state_manager.save_state()
         except OSError:
             logger.exception("魚拓の記録を状態ファイルに保存できませんでした")
 
-        # 10. 通知失敗があればエラー終了する
+        # 11. 通知失敗があればエラー終了する
         # GitHub Actions のジョブが失敗するため、サイレントな取りこぼしを防ぐ。
         # 状態はすでに保存済みで、ワークフローは終了コード 1 でもコミットする。
         if failed_outage_ids:

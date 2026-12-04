@@ -5,6 +5,7 @@ import logging
 from dataclasses import replace
 
 import pytest
+import requests
 
 from src.archiver import WaybackArchiver
 from src.config import MONTHLY_TWEET_LIMIT, WAYBACK_RUN_BUDGET
@@ -698,3 +699,219 @@ class TestArchiveIntegration:
         assert main() == 1
 
         archiver_class.assert_not_called()
+
+
+def _posting(mocker, ids):
+    """呼ばれるたびに last_tweet_id を ids の順に設定して True を返す _post_tweet"""
+    it = iter(ids)
+
+    def fake(self, message, in_reply_to_tweet_id=None):
+        self.last_tweet_id = next(it)
+        return True
+
+    return mocker.patch(
+        "src.main.XNotifier._post_tweet", autospec=True, side_effect=fake
+    )
+
+
+class TestArchiveReply:
+    """魚拓の取得後に元ツイートへ魚拓 URL をリプライするテスト"""
+
+    def test_replies_archive_url_to_sent_tweet(
+        self, mocker, state_file, fetch, allow_sending, archiver, sample_outage
+    ):
+        """通知したツイートへ魚拓 URL をリプライし、リプライもカウンタに数えること"""
+        fetch.return_value = [sample_outage]
+        post = _posting(mocker, ["111", "222"])
+        archiver.archive.side_effect = _archived
+
+        assert main() == 0
+
+        assert post.call_count == 2
+        first, second = post.call_args_list
+        assert first.kwargs.get("in_reply_to_tweet_id") is None
+        assert second.kwargs["in_reply_to_tweet_id"] == "111"
+        assert _archived(sample_outage.url) in second.args[1]
+        state = _read_state(state_file)
+        assert state["stats"]["total_notifications_this_month"] == 2
+        stored = state["outages"][sample_outage.id]
+        assert stored["notified_statuses"] == [""]
+        assert [a["url"] for a in stored["archives"]] == [_archived(sample_outage.url)]
+
+    def test_replies_to_each_tweet_in_order(
+        self, mocker, state_file, fetch, allow_sending, archiver, make_outage
+    ):
+        """複数件を通知した実行では、各魚拓をそれぞれの元ツイートへリプライすること"""
+        first = make_outage("1", title="1 件目", area="")
+        second = make_outage("2", date="2025.12.21", title="2 件目", area="")
+        fetch.return_value = [first, second]
+        post = _posting(mocker, ["111", "222", "333", "444"])
+        archiver.archive.side_effect = _archived
+
+        assert main() == 0
+
+        replies = [
+            (c.kwargs["in_reply_to_tweet_id"], c.args[1])
+            for c in post.call_args_list
+            if c.kwargs.get("in_reply_to_tweet_id")
+        ]
+        assert [tweet_id for tweet_id, _ in replies] == ["111", "222"]
+        assert _archived(first.url) in replies[0][1]
+        assert _archived(second.url) in replies[1][1]
+        assert _read_state(state_file)["stats"]["total_notifications_this_month"] == 4
+
+    def test_no_reply_when_archive_failed(
+        self, mocker, state_file, fetch, allow_sending, archiver, sample_outage
+    ):
+        """魚拓を取れなかった件はリプライしないこと"""
+        fetch.return_value = [sample_outage]
+        post = _posting(mocker, ["111"])
+        archiver.archive.side_effect = None
+        archiver.archive.return_value = None
+
+        assert main() == 0
+
+        assert post.call_count == 1
+        assert _read_state(state_file)["stats"]["total_notifications_this_month"] == 1
+
+    def test_no_reply_when_notification_skipped(
+        self, mocker, state_file, fetch, archiver, sample_outage
+    ):
+        """月間上限で通知がスキップされた件は、魚拓を取ってもリプライしないこと"""
+        _write_state(state_file, count=MONTHLY_TWEET_LIMIT)
+        fetch.return_value = [sample_outage]
+        post = _posting(mocker, [])
+        archiver.archive.side_effect = _archived
+
+        assert main() == 0
+
+        post.assert_not_called()
+        archiver.archive.assert_called_once()
+        state = _read_state(state_file)
+        assert state["stats"]["total_notifications_this_month"] == MONTHLY_TWEET_LIMIT
+        assert [a["url"] for a in state["outages"][sample_outage.id]["archives"]] == [
+            _archived(sample_outage.url)
+        ]
+
+    def test_no_reply_when_limit_reached_by_notification(
+        self, mocker, state_file, fetch, archiver, sample_outage, caplog
+    ):
+        """通知で月間上限に達したら、リプライは出さず失敗にも数えないこと"""
+        _write_state(state_file, count=MONTHLY_TWEET_LIMIT - 1)
+        fetch.return_value = [sample_outage]
+        post = _posting(mocker, ["111"])
+        archiver.archive.side_effect = _archived
+
+        with caplog.at_level(logging.INFO):
+            assert main() == 0
+
+        assert post.call_count == 1
+        assert (
+            _read_state(state_file)["stats"]["total_notifications_this_month"]
+            == MONTHLY_TWEET_LIMIT
+        )
+        assert not any(
+            r.levelno >= logging.WARNING and "リプライ" in r.getMessage()
+            for r in caplog.records
+        )
+
+    def test_no_reply_when_reduced_ratio_reached(
+        self, mocker, state_file, fetch, archiver, sample_outage
+    ):
+        """通知で 90% に達したら、ステータス変更と同じ扱いでリプライを出さないこと"""
+        count = int(MONTHLY_TWEET_LIMIT * 0.90) - 1
+        _write_state(state_file, count=count)
+        fetch.return_value = [sample_outage]
+        post = _posting(mocker, ["111"])
+        archiver.archive.side_effect = _archived
+
+        assert main() == 0
+
+        assert post.call_count == 1
+        assert (
+            _read_state(state_file)["stats"]["total_notifications_this_month"]
+            == count + 1
+        )
+
+    def test_no_reply_without_tweet_id(
+        self, mocker, state_file, fetch, allow_sending, archiver, sample_outage
+    ):
+        """投稿は成功扱いでもツイート ID が分からない件（403 duplicate 等）はリプライしないこと"""
+        fetch.return_value = [sample_outage]
+        post = mocker.patch("src.main.XNotifier._post_tweet", return_value=True)
+        archiver.archive.side_effect = _archived
+
+        assert main() == 0
+
+        post.assert_called_once()
+        assert _read_state(state_file)["stats"]["total_notifications_this_month"] == 1
+
+    def test_reply_exception_does_not_affect_exit_code(
+        self, mocker, state_file, fetch, allow_sending, archiver, sample_outage, caplog
+    ):
+        """リプライが例外を投げても終了コード 0 で、通知済みマークと魚拓の記録が保存され、
+        カウンタは通知の 1 件だけであること"""
+        fetch.return_value = [sample_outage]
+        calls = 0
+
+        def fake(self, message, in_reply_to_tweet_id=None):
+            nonlocal calls
+            calls += 1
+            if calls == 1:
+                self.last_tweet_id = "111"
+                return True
+            raise requests.exceptions.ConnectionError("reset")
+
+        mocker.patch("src.main.XNotifier._post_tweet", autospec=True, side_effect=fake)
+        archiver.archive.side_effect = _archived
+
+        with caplog.at_level(logging.INFO):
+            assert main() == 0
+
+        assert calls == 2
+        state = _read_state(state_file)
+        stored = state["outages"][sample_outage.id]
+        assert stored["notified_statuses"] == [""]
+        assert [a["url"] for a in stored["archives"]] == [_archived(sample_outage.url)]
+        assert state["stats"]["total_notifications_this_month"] == 1
+        assert "魚拓のリプライを 0 件投稿、1 件失敗" in [
+            r.getMessage() for r in caplog.records if r.levelno == logging.WARNING
+        ]
+
+    def test_reply_failure_is_summarized_as_warning(
+        self, mocker, state_file, fetch, allow_sending, archiver, sample_outage, caplog
+    ):
+        """リプライの投稿が False を返したら WARNING に出し、カウンタに数えないこと"""
+        fetch.return_value = [sample_outage]
+        _posting(mocker, ["111"])
+        reply = mocker.patch(
+            "src.main.XNotifier.reply_with_archive", return_value=False
+        )
+        archiver.archive.side_effect = _archived
+
+        with caplog.at_level(logging.INFO):
+            assert main() == 0
+
+        reply.assert_called_once_with("111", _archived(sample_outage.url))
+        assert "魚拓のリプライを 0 件投稿、1 件失敗" in [
+            r.getMessage() for r in caplog.records if r.levelno == logging.WARNING
+        ]
+        assert _read_state(state_file)["stats"]["total_notifications_this_month"] == 1
+
+    def test_success_is_summarized_as_info(
+        self, mocker, state_file, fetch, allow_sending, archiver, sample_outage, caplog
+    ):
+        """リプライがすべて成功したらサマリを INFO に出すこと"""
+        fetch.return_value = [sample_outage]
+        _posting(mocker, ["111", "222"])
+        archiver.archive.side_effect = _archived
+
+        with caplog.at_level(logging.INFO):
+            assert main() == 0
+
+        summaries = [
+            (r.levelno, r.getMessage())
+            for r in caplog.records
+            if r.getMessage().startswith("魚拓のリプライを")
+        ]
+        assert summaries == [(logging.INFO, "魚拓のリプライを 1 件投稿、0 件失敗")]
