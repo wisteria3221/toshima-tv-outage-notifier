@@ -7,7 +7,7 @@ import pytest
 import requests
 import tweepy
 
-from src.config import MONTHLY_TWEET_LIMIT
+from src.config import MONTHLY_TWEET_LIMIT, REQUEST_TIMEOUT
 from src.notifier import (
     _RATE_LIMIT_CRITICAL_RATIO,
     _RATE_LIMIT_REDUCED_RATIO,
@@ -373,6 +373,35 @@ class TestPostTweetErrors:
         """
         notifier = failing_notifier(requests.exceptions.ConnectionError("network down"))
         assert notifier._post_tweet("hello") is False
+
+
+class TestClientTimeout:
+    """X API への HTTP 要求のタイムアウトのテスト"""
+
+    def test_client_session_requests_have_timeout(self, mocker, monkeypatch):
+        """tweepy の HTTP 要求に REQUEST_TIMEOUT が付くこと
+
+        tweepy は session.request を timeout なしで呼ぶため、X API が応答を止めると
+        ジョブの上限まで固まり、投稿済みの状態がコミットされないまま殺される。
+        """
+        mocker.patch("src.notifier.DRY_RUN", False)
+        for key in (
+            "X_API_KEY",
+            "X_API_SECRET",
+            "X_ACCESS_TOKEN",
+            "X_ACCESS_TOKEN_SECRET",
+        ):
+            monkeypatch.setenv(key, "dummy")
+        send = mocker.patch(
+            "requests.Session.request", side_effect=requests.exceptions.Timeout
+        )
+
+        notifier = XNotifier()
+        assert notifier.client is not None
+        with pytest.raises(requests.exceptions.Timeout):
+            notifier.client.request("POST", "/2/tweets", json={}, user_auth=True)
+
+        assert send.call_args.kwargs["timeout"] == REQUEST_TIMEOUT
 
 
 class TestLastTweetId:

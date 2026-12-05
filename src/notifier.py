@@ -1,12 +1,13 @@
 """X（Twitter）通知モジュール"""
 
+import functools
 import logging
 import re
 
 import requests
 import tweepy
 
-from .config import DRY_RUN, MONTHLY_TWEET_LIMIT, get_x_credentials
+from .config import DRY_RUN, MONTHLY_TWEET_LIMIT, REQUEST_TIMEOUT, get_x_credentials
 from .scraper import OutageInfo
 from .state_manager import StateManager, StatusChange, display_status
 
@@ -104,6 +105,13 @@ class XNotifier:
 
         try:
             client = tweepy.Client(**creds)
+            # tweepy は session.request を timeout なしで呼ぶ。X API が応答を止めると
+            # ジョブの上限まで固まり、投稿済みの状態をコミットできないまま殺されるので、
+            # セッションの要求に既定のタイムアウトを付ける。タイムアウトで投稿済みかどうか
+            # 分からなくなっても、失敗扱い → 次回再投稿 → 403 duplicate で通知済みになる
+            client.session.request = functools.partial(
+                client.session.request, timeout=REQUEST_TIMEOUT
+            )
             logger.info("X APIクライアントを初期化しました")
             return client
 
@@ -138,7 +146,7 @@ class XNotifier:
     def _format_new_outage_message(self, outage: OutageInfo) -> str:
         """新規障害用メッセージをフォーマット
 
-        初めて検出した時点で既にステータスが付いている障害（30 分の間に発生と復旧が
+        初めて検出した時点で既にステータスが付いている障害（前回の実行から今回までの間に発生と復旧が
         済んだもの、状態ファイル初期化後の過去エントリなど）は、そのステータスを
         反映して通知する。進行中として通知すると、その後の復旧通知が出ないまま
         （検出時のステータスが通知済みになるため）利用者に誤った状況が伝わる。

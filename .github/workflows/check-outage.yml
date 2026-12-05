@@ -23,6 +23,11 @@ concurrency:
 jobs:
   check-outage:
     runs-on: ubuntu-latest
+    # 既定の 360 分のままだと、通信が固まったときに後続の実行を何時間も止めてしまう。
+    # 通常は数分で終わる（最悪でもスクレイピングの再試行 3 分強 + 魚拓の時間予算 5 分 + 投稿）。
+    # Healthchecks の Grace（30 分）より短くし、時間切れでも下の always() のステップで
+    # 状態をコミットし /fail を送れるようにする。
+    timeout-minutes: 20
     env:
       # Healthchecks.io の Ping URL（任意）。未設定なら死活報告ステップはスキップされる。
       # GitHub 側の schedule 間引きやランナー障害で「そもそも起動していない」状態を検知するため、
@@ -80,12 +85,17 @@ jobs:
           fi
           exit "$code"
 
-      # 終了コード 1 でもコミットする。部分失敗時に成功した通知のマークを捨てると、
-      # 次回実行で同じ障害を二重投稿してしまうため。
-      # 終了コード 2（上流不通）やステップ自体の異常終了（exit_code 未設定）ではコミットしない。
+      # 終了コード 2（上流不通）以外ではコミットする。
+      #   1: 部分失敗時に成功した通知のマークを捨てると、次回実行で同じ障害を二重投稿するため
+      #   キャンセル・時間切れ・強制終了（exit_code 未設定や 137 など）: main は魚拓の前に
+      #      通知済みの状態を保存している。ここで捨てると投稿済みの障害を次回また投稿するため、
+      #      always() でキャンセル後も実行する
+      # state.json は save_state() が一時ファイルから差し替えて書くので、途中で殺されても
+      # 前回か今回の保存のどちらかの完全な内容が残る（念のため JSON として読めるかは確かめる）。
+      # 2 では状態を保存しないので、ここでコミットするものは無い。
       - name: Commit state changes
         id: commit
-        if: ${{ !cancelled() && contains(fromJSON('["0", "1"]'), steps.checker.outputs.exit_code) }}
+        if: ${{ always() && steps.checker.outputs.exit_code != '2' }}
         run: |
           git config --local user.email "github-actions[bot]@users.noreply.github.com"
           git config --local user.name "github-actions[bot]"
@@ -94,6 +104,10 @@ jobs:
             echo "状態ファイルに変更はありません"
             exit 0
           fi
+          python3 -m json.tool data/state.json > /dev/null || {
+            echo "::error title=Invalid state file::data/state.json が JSON として読めないためコミットしません。"
+            exit 1
+          }
           git commit -m "chore: Update outage state [skip ci]"
           # concurrency は Actions 同士しか直列化しないため、人が main に push した直後の
           # 実行では push が拒否される。そのまま失敗すると投稿済みの状態がコミットされず
