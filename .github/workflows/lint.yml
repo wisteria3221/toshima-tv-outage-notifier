@@ -7,6 +7,11 @@ on:
     branches: [main]
   workflow_dispatch:
 
+# PR に続けて push したら古いコミットのランは止める（main への push は結果を残すため止めない）
+concurrency:
+  group: lint-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 # 障害チェック（check-outage.yml）は 10 分ごとに動くため、Lint とテストはそちらで毎回は実行せず
 # push / PR 時にここで実行する。checkout と依存インストールを 1 回で済ませるため 1 ジョブにまとめ、
 # Lint が失敗してもテスト結果は分かるようにテストのステップは常に実行する。
@@ -28,6 +33,7 @@ jobs:
         with:
           cache-python: true
           prune-cache: false
+          cache-suffix: dev
 
       - name: Install dependencies
         run: uv sync --all-extras --frozen

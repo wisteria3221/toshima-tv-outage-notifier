@@ -9,7 +9,6 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 
-from .config import STATE_FILE_PATH
 from .scraper import OutageInfo
 
 logger = logging.getLogger(__name__)
@@ -82,13 +81,13 @@ class StateManager:
 
     SCHEMA_VERSION = "1.2"
 
-    def __init__(self, state_file: Path | None = None):
+    def __init__(self, state_file: Path):
         """初期化
 
         Args:
-            state_file: 状態ファイルのパス（デフォルト: data/state.json）
+            state_file: 状態ファイルのパス（本番は config.STATE_FILE_PATH）
         """
-        self.state_file = state_file or STATE_FILE_PATH
+        self.state_file = state_file
         self.state = self._load_state()
         self._dirty = False
 
@@ -334,11 +333,11 @@ class StateManager:
     def increment_notification_count(self) -> None:
         """月間通知カウントをインクリメント"""
         self._ensure_current_month()
-        stats = self.state.get("stats", {})
+        # _ensure_current_month() の後なので stats は必ずある
+        stats = self.state["stats"]
         stats["total_notifications_this_month"] = (
             stats.get("total_notifications_this_month", 0) + 1
         )
-        self.state["stats"] = stats
         self._mark_dirty()
 
     def get_notification_count_this_month(self) -> int:

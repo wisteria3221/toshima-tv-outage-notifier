@@ -50,12 +50,16 @@ class _PendingNotification:
     outage_id: str  # 通知済みマーク対象の障害ID
     status: str  # 通知済みマーク対象のステータス
     url: str  # 魚拓の対象（詳細ページ URL。通知本文の「詳細:」行と同じ）
-    label: str  # ログ用の種別名（「新規障害」「ステータス変更」）
     description: str  # ログ用の対象の説明（タイトル、旧→新ステータスなど）
     # 通知で投稿したツイートの ID（魚拓のリプライ先）。スキップ・DRY RUN・
     # 403 duplicate で成功扱いにした件など、ID が分からなければ None
     tweet_id: str | None = None
     archive_url: str | None = None  # 取得できた魚拓の公開 URL（失敗なら None）
+
+    @property
+    def label(self) -> str:
+        """ログ用の種別名"""
+        return "新規障害" if self.change_type == "new" else "ステータス変更"
 
 
 def _pending_notifications(
@@ -70,7 +74,6 @@ def _pending_notifications(
             outage_id=outage.id,
             status=outage.status,
             url=outage.url,
-            label="新規障害",
             description=outage.title,
         )
         for outage in changes.new_outages
@@ -82,7 +85,6 @@ def _pending_notifications(
             outage_id=change.outage.id,
             status=change.new_status,
             url=change.outage.url,
-            label="ステータス変更",
             description=f"{change.outage.title} ({change.describe()})",
         )
         for change in changes.status_changes
@@ -90,21 +92,33 @@ def _pending_notifications(
     return pending
 
 
+def _posting_allowed(state_manager: StateManager, change_type: str) -> bool:
+    """月間上限と 90% 到達時の絞り込みの両方を通るか（1 件ごとに呼ぶ）
+
+    通知と魚拓のリプライで同じ判定を使う。リプライはステータス変更と同じ扱い
+    （"status_change"）で絞り込む。
+    """
+    return can_send_notification(state_manager) and should_notify_change(
+        state_manager, change_type
+    )
+
+
+def _log_best_effort_summary(message: str, ok: int, failed: int) -> None:
+    """ベストエフォート処理の件数サマリを出す（試行 0 件なら出さず、失敗があれば WARNING）"""
+    if failed:
+        logger.warning(message)
+    elif ok:
+        logger.info(message)
+
+
 def _process_notification(
-    state_manager: StateManager,
-    change_type: str,
-    notify: Callable[[], bool],
-    outage_id: str,
-    status: str,
+    state_manager: StateManager, item: _PendingNotification
 ) -> Literal["sent", "skipped", "failed"]:
     """通知可否を判定し、許可された場合のみ投稿・マーク・カウンタ加算を行う。
 
     Args:
         state_manager: 状態マネージャ
-        change_type: 変更種別（"new" または "status_change"）
-        notify: 引数なしで呼べる投稿関数。成功時 True / 失敗時 False を返す
-        outage_id: 通知済みマーク対象の障害ID
-        status: 通知済みマーク対象のステータス
+        item: 通知の作業単位（item.notify は成功時 True / 失敗時 False を返す）
 
     Returns:
         "sent": 実際に投稿した
@@ -112,25 +126,23 @@ def _process_notification(
         "failed": 投稿を試みたが失敗した（リトライ対象）
     """
     # 通知可否判定 → 投稿 → 通知済みマーク → カウンタ加算 の順序を保つ。
-    # can_send_notification / should_notify_change が False の場合は意図的なスキップ
-    # （"skipped"）、投稿が失敗した場合は "failed" として呼び出し側でエラー扱いする。
+    # 投稿制限に当たった場合は意図的なスキップ（"skipped"）、投稿が失敗した場合は
+    # "failed" として呼び出し側でエラー扱いする。
     # 1 回の実行で複数件送るとその間にカウンタが進むため、月間上限は 1 件ごとに
     # 判定して上限を超えないようにする。
-    if not can_send_notification(state_manager) or not should_notify_change(
-        state_manager, change_type
-    ):
+    if not _posting_allowed(state_manager, item.change_type):
         return "skipped"
     # tweepy は接続エラーやタイムアウトを TweepyException に包まず requests の例外のまま
     # 投げる。ここで捕捉せずに main() の外側まで抜けると状態が保存されず、同じ実行で
     # 成功した通知のマークも失われて次回二重投稿になるため、"failed" として扱う。
     try:
-        sent = notify()
+        sent = item.notify()
     except Exception:
         logger.exception("投稿処理で予期しない例外が発生しました")
         sent = False
     if not sent:
         return "failed"
-    state_manager.mark_notified(outage_id, status)
+    state_manager.mark_notified(item.outage_id, item.status)
     state_manager.increment_notification_count()
     return "sent"
 
@@ -240,9 +252,7 @@ def _reply_with_archives(
     for item in targets:
         if item.tweet_id is None or item.archive_url is None:
             continue
-        if not can_send_notification(state_manager) or not should_notify_change(
-            state_manager, "status_change"
-        ):
+        if not _posting_allowed(state_manager, "status_change"):
             logger.info(
                 f"投稿制限のため魚拓のリプライをスキップしました: {item.description}"
             )
@@ -256,11 +266,10 @@ def _reply_with_archives(
                 f"魚拓のリプライで予期しない例外が発生しました: {item.description}",
                 exc_info=True,
             )
-            replied = False
-        else:
-            if not replied:
-                logger.warning(f"魚拓のリプライに失敗しました: {item.description}")
+            failure_count += 1
+            continue
         if not replied:
+            logger.warning(f"魚拓のリプライに失敗しました: {item.description}")
             failure_count += 1
             continue
         state_manager.increment_notification_count()
@@ -352,13 +361,7 @@ def main() -> int:
 
         notifier = XNotifier()
         for item in _pending_notifications(changes, notifier):
-            result = _process_notification(
-                state_manager,
-                item.change_type,
-                item.notify,
-                item.outage_id,
-                item.status,
-            )
+            result = _process_notification(state_manager, item)
             if result == "sent":
                 # 次の件の投稿で上書きされる前に、魚拓のリプライ先として控える
                 item.tweet_id = notifier.last_tweet_id
@@ -405,14 +408,11 @@ def main() -> int:
         archived_count, archive_failed_count = _archive_outages(
             state_manager, archive_targets
         )
-        if archived_count or archive_failed_count:
-            archive_summary = (
-                f"魚拓を {archived_count} 件取得、{archive_failed_count} 件失敗"
-            )
-            if archive_failed_count:
-                logger.warning(archive_summary)
-            else:
-                logger.info(archive_summary)
+        _log_best_effort_summary(
+            f"魚拓を {archived_count} 件取得、{archive_failed_count} 件失敗",
+            archived_count,
+            archive_failed_count,
+        )
 
         # 9. 取得できた魚拓を元ツイートへのリプライで示す
         # 魚拓と同じくベストエフォートで、結果は終了コード・通知済みマーク・
@@ -420,14 +420,11 @@ def main() -> int:
         replied_count, reply_failed_count = _reply_with_archives(
             state_manager, notifier, archive_targets
         )
-        if replied_count or reply_failed_count:
-            reply_summary = (
-                f"魚拓のリプライを {replied_count} 件投稿、{reply_failed_count} 件失敗"
-            )
-            if reply_failed_count:
-                logger.warning(reply_summary)
-            else:
-                logger.info(reply_summary)
+        _log_best_effort_summary(
+            f"魚拓のリプライを {replied_count} 件投稿、{reply_failed_count} 件失敗",
+            replied_count,
+            reply_failed_count,
+        )
 
         # 10. 魚拓の記録とリプライのカウンタを保存する
         # （どちらも無ければ dirty でないので書き込みはスキップされる）

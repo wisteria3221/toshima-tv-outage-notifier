@@ -419,26 +419,30 @@ class TestWaitForCaptureFailures:
         """個々の HTTP 要求のタイムアウトを期限までの残り時間に切り詰めること"""
         _add_submit({"url": TARGET_URL, "job_id": JOB_ID})
         _add_status({"status": "success", "timestamp": TIMESTAMP})
-        post = mocker.spy(archiver.session, "post")
-        get = mocker.spy(archiver.session, "get")
+        request = mocker.spy(archiver.session, "request")
         remaining = REQUEST_TIMEOUT / 2
 
         assert archiver.archive(TARGET_URL, deadline=fake_clock.now + remaining)
 
-        assert post.call_args.kwargs["timeout"] == remaining
+        post, get = request.call_args_list
+        assert post.args[0] == "POST"
+        assert post.kwargs["timeout"] == remaining
         # 問い合わせは最初の待機の後なので、その分だけ短くなる
-        assert get.call_args.kwargs["timeout"] == remaining - WAYBACK_POLL_INTERVAL
+        assert get.args[0] == "GET"
+        assert get.kwargs["timeout"] == remaining - WAYBACK_POLL_INTERVAL
 
     @responses_lib.activate
     def test_request_timeout_defaults_to_request_timeout(self, archiver, mocker):
         """残り時間に余裕があれば通常の REQUEST_TIMEOUT を使うこと"""
         _add_submit({"url": TARGET_URL, "job_id": JOB_ID})
         _add_status({"status": "success", "timestamp": TIMESTAMP})
-        post = mocker.spy(archiver.session, "post")
+        request = mocker.spy(archiver.session, "request")
 
         assert archiver.archive(TARGET_URL) == ARCHIVED_URL
 
-        assert post.call_args.kwargs["timeout"] == REQUEST_TIMEOUT
+        post = request.call_args_list[0]
+        assert post.args[0] == "POST"
+        assert post.kwargs["timeout"] == REQUEST_TIMEOUT
 
     @responses_lib.activate
     def test_deadline_already_passed_sends_nothing(
