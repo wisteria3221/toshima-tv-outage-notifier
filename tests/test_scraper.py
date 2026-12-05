@@ -272,12 +272,7 @@ class TestFetchWithRetry:
     @responses_lib.activate
     def test_successful_fetch_returns_html(self, scraper):
         """正常レスポンスでHTMLを返すこと"""
-        responses_lib.add(
-            responses_lib.GET,
-            TOSHIMA_TROUBLE_URL,
-            body="<html><body>test</body></html>",
-            status=200,
-        )
+        _add_list_page("<html><body>test</body></html>")
         result = scraper._fetch_with_retry(TOSHIMA_TROUBLE_URL)
         assert result is not None
         assert "test" in result

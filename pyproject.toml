@@ -17,12 +17,10 @@ dev = [
     "ruff>=0.17.4",
 ]
 
-[tool.hatch.build.targets.wheel]
-packages = ["src"]
-
-[build-system]
-requires = ["hatchling"]
-build-backend = "hatchling.build"
+# `python -m src.main` でリポジトリから直接動かすので、プロジェクト自体はビルド・インストールしない
+# （CI の uv sync / uv run で毎回 editable ビルドが走るのを避ける）
+[tool.uv]
+package = false
 
 # Ruff configuration
 [tool.ruff]

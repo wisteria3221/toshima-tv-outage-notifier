@@ -357,12 +357,10 @@ class XNotifier:
             return False
 
         try:
-            if in_reply_to_tweet_id:
-                response = self.client.create_tweet(
-                    text=message, in_reply_to_tweet_id=in_reply_to_tweet_id
-                )
-            else:
-                response = self.client.create_tweet(text=message)
+            # in_reply_to_tweet_id=None は tweepy の既定値で、通常の投稿になる
+            response = self.client.create_tweet(
+                text=message, in_reply_to_tweet_id=in_reply_to_tweet_id
+            )
             tweet_id = response.data.get("id") if response.data else None
             if tweet_id is not None:
                 self.last_tweet_id = str(tweet_id)

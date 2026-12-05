@@ -323,7 +323,7 @@ wheels = [
 [[package]]
 name = "toshima-tv-outage-notifier"
 version = "0.1.0"
-source = { editable = "." }
+source = { virtual = "." }
 dependencies = [
     { name = "beautifulsoup4" },
     { name = "python-dotenv" },

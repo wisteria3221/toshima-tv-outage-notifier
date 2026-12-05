@@ -223,58 +223,60 @@ class WaybackArchiver:
             "js_behavior_timeout": "0",
             "if_not_archived_within": str(WAYBACK_IF_NOT_ARCHIVED_WITHIN),
         }
-        timeout = _request_timeout(deadline)
-        try:
-            response = self.session.post(WAYBACK_SAVE_URL, data=form, timeout=timeout)
-        except requests.RequestException as e:
-            # requests の例外メッセージには URL は含まれるがヘッダ（認証情報）は含まれない
-            raise _TransientError(str(e)) from e
-
-        payload, problem = _parse_json_object(response)
-        message = payload.get("message") if payload else None
-        if not response.ok:
-            detail = f"HTTP {response.status_code} {message or ''}".rstrip()
-            if is_transient_status(response.status_code):
-                raise _TransientError(detail)
-            logger.warning(f"魚拓の保存要求が拒否されました: {url} - {detail}")
-            return None
+        payload = self._request_json(
+            "POST",
+            WAYBACK_SAVE_URL,
+            deadline,
+            rejected=f"魚拓の保存要求が拒否されました: {url}",
+            data=form,
+        )
         if payload is None:
-            # 200 でも HTML（メンテナンスページ）が返ることがある
-            raise _TransientError(f"{problem} HTTP {response.status_code}")
+            return None
         job_id = payload.get("job_id")
         if not job_id:
             # レート制限やセッション上限では 200 で {"message": ...} だけが返る
             logger.warning(
-                f"魚拓の保存要求が受け付けられませんでした: {url} - {message or '理由不明'}"
+                f"魚拓の保存要求が受け付けられませんでした: {url} - "
+                f"{payload.get('message') or '理由不明'}"
             )
             return None
         return str(job_id)
 
-    def _fetch_status(
-        self, status_url: str, job_id: str, deadline: float
+    def _fetch_status(self, job_id: str, deadline: float) -> dict | None:
+        """ステータスを 1 回問い合わせる（失敗の区分は _request_json と同じ）"""
+        return self._request_json(
+            "GET",
+            f"{WAYBACK_SAVE_URL}/status/{job_id}",
+            deadline,
+            rejected=f"魚拓の完了確認が拒否されました: job_id={job_id}",
+        )
+
+    def _request_json(
+        self, method: str, url: str, deadline: float, *, rejected: str, **kwargs
     ) -> dict | None:
-        """ステータスを 1 回問い合わせる
+        """要求を 1 回送り、JSON オブジェクトの応答を返す
 
         通信エラー・5xx・408/429・非 JSON 応答は一時的な失敗として _TransientError を
-        送出する（呼び出し側が期限まで再試行する）。それ以外の 4xx は再試行しても
-        変わらないので WARNING を出して None を返す。
+        送出する（呼び出し側が再試行する）。それ以外の 4xx は再試行しても変わらないので
+        `rejected` に HTTP ステータスを添えて WARNING を出し、None を返す。
         """
         timeout = _request_timeout(deadline)
         try:
-            response = self.session.get(status_url, timeout=timeout)
+            response = self.session.request(method, url, timeout=timeout, **kwargs)
         except requests.RequestException as e:
+            # requests の例外メッセージには URL は含まれるがヘッダ（認証情報）は含まれない
             raise _TransientError(str(e)) from e
+
         payload, problem = _parse_json_object(response)
         if not response.ok:
             message = payload.get("message") if payload else None
             detail = f"HTTP {response.status_code} {message or ''}".rstrip()
             if is_transient_status(response.status_code):
                 raise _TransientError(detail)
-            logger.warning(
-                f"魚拓の完了確認が拒否されました: job_id={job_id} - {detail}"
-            )
+            logger.warning(f"{rejected} - {detail}")
             return None
         if payload is None:
+            # 200 でも HTML（メンテナンスページ）が返ることがある
             raise _TransientError(f"{problem} HTTP {response.status_code}")
         return payload
 
@@ -293,7 +295,6 @@ class WaybackArchiver:
         Raises:
             _DeadlineError: 期限までに success にならない場合
         """
-        status_url = f"{WAYBACK_SAVE_URL}/status/{job_id}"
         while True:
             # 次の待機が終わる前に期限を超えるなら諦める（待ってから判定すると期限を
             # 待機間隔ぶん超過する）
@@ -302,7 +303,7 @@ class WaybackArchiver:
             sleep(WAYBACK_POLL_INTERVAL)
 
             try:
-                payload = self._fetch_status(status_url, job_id, deadline)
+                payload = self._fetch_status(job_id, deadline)
             except _TransientError as e:
                 logger.info(
                     f"魚拓の完了確認に失敗したため再試行します: job_id={job_id} - {e}"
