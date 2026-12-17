@@ -588,10 +588,30 @@
           "url": "https://web.archive.org/web/20261206061726/https://www.toshima.co.jp/trouble/detail/126"
         }
       ]
+    },
+    "127": {
+      "id": "127",
+      "date": "2026.12.17",
+      "status": "",
+      "title": "【マイページ】セキュリティ対策に伴う緊急メンテナンス等に関する事前のご案内",
+      "area": "",
+      "url": "https://www.toshima.co.jp/trouble/detail/127",
+      "first_seen": "2026-12-17T08:47:28.436203+00:00",
+      "last_updated": "2026-12-17T08:47:28.436203+00:00",
+      "notified_statuses": [
+        ""
+      ],
+      "archives": [
+        {
+          "status": "",
+          "archived_at": "2026-12-17T08:47:45.864209+00:00",
+          "url": "https://web.archive.org/web/20261217084734/https://www.toshima.co.jp/trouble/detail/127"
+        }
+      ]
     }
   },
   "stats": {
-    "total_notifications_this_month": 2,
+    "total_notifications_this_month": 4,
     "month": "2026-12"
   }
 }
