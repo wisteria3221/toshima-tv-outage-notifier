@@ -119,8 +119,21 @@ def run_jobs(run_id: int) -> list[dict]:
     return gh_api(f"repos/{{owner}}/{{repo}}/actions/runs/{run_id}/jobs")["jobs"]
 
 
+# gh 2.107.0 以降はエスケープシーケンス（ログの色付けなど）を含む応答の出力を拒否するので、
+# 明示的に許可する。フラグを知らない旧版の gh では付けずに取り直す。
+_ANSI_ESCAPE = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]")
+
+
 def job_log(job_id: int) -> str:
-    return run(["gh", "api", f"repos/{{owner}}/{{repo}}/actions/jobs/{job_id}/logs"])
+    cmd = ["gh", "api", f"repos/{{owner}}/{{repo}}/actions/jobs/{job_id}/logs"]
+    try:
+        text = run([*cmd, "--allow-escape-sequences"])
+    except RuntimeError as e:
+        if "unknown flag" not in str(e):
+            raise
+        text = run(cmd)
+    # 色付けの制御文字が残ると、行頭の ##[error] などとの照合がずれるので取り除く
+    return _ANSI_ESCAPE.sub("", text)
 
 
 def truncation_note(times: list[datetime], since: datetime, source: str) -> None:
