@@ -322,9 +322,8 @@ def main() -> int:
         text=True,
         check=True,
     ).stdout.strip()
-    repo = gh(
-        "repo", "view", "--json", "nameWithOwner", "--jq", ".nameWithOwner"
-    ).strip()
+    # gh repo view は GraphQL を使い、クラウドのセッションでは拒否されるので REST で取る
+    repo = gh("api", "repos/{owner}/{repo}", "--jq", ".full_name").strip()
     print(f"## push 後の確認（`{sha[:7]}`）\n")
 
     status = 0
