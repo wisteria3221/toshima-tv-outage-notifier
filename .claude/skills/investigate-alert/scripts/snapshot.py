@@ -126,12 +126,19 @@ _ANSI_ESCAPE = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]")
 
 def job_log(job_id: int) -> str:
     cmd = ["gh", "api", f"repos/{{owner}}/{{repo}}/actions/jobs/{job_id}/logs"]
-    try:
-        text = run([*cmd, "--allow-escape-sequences"])
-    except RuntimeError as e:
-        if "unknown flag" not in str(e):
-            raise
+    # run() の例外は stderr の末尾 1 行しか持たず、旧版の "unknown flag" は先頭行に出る
+    # （末尾は使い方の表示）ので、ここでは stderr 全体を見て判定する
+    result = subprocess.run(
+        [*cmd, "--allow-escape-sequences"], capture_output=True, text=True
+    )
+    if result.returncode == 0:
+        text = result.stdout
+    elif "unknown flag" in result.stderr:
         text = run(cmd)
+    else:
+        raise RuntimeError(
+            (result.stderr or result.stdout).strip().splitlines()[-1:] or ["失敗"]
+        )
     # 色付けの制御文字が残ると、行頭の ##[error] などとの照合がずれるので取り除く
     return _ANSI_ESCAPE.sub("", text)
 
