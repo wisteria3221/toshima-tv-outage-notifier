@@ -18,7 +18,7 @@ import re
 import subprocess
 import sys
 import time
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta, timezone
 
 LINT_WORKFLOW = "lint.yml"
 OUTAGE_WORKFLOW = "check-outage.yml"
@@ -51,12 +51,33 @@ def gh_json(*args: str):
 
 
 def parse_time(value: str) -> datetime:
-    return datetime.fromisoformat(value.replace("Z", "+00:00"))
+    """API の時刻（末尾 Z や +00:00 付き）を読む。Python 3.11 以降は Z をそのまま読める。"""
+    return datetime.fromisoformat(value)
+
+
+def parse_arg_time(value: str) -> datetime:
+    """引数の時刻を読む（argparse の type 用）。末尾の Z は UTC、時差の無い値は UTC とみなす。
+
+    日付だけの値（2026-12-19Z など）は fromisoformat が Z を読めないので、Z を外してから読む。
+    """
+    try:
+        t = datetime.fromisoformat(value.removesuffix("Z"))
+    except ValueError:
+        raise argparse.ArgumentTypeError(
+            f"ISO 8601 の時刻として読めない: {value}"
+        ) from None
+    if value.endswith("Z"):
+        if t.tzinfo:
+            raise argparse.ArgumentTypeError(f"時差と Z が両方ある: {value}")
+        t = t.replace(tzinfo=UTC)
+    elif t.tzinfo is None:
+        t = t.replace(tzinfo=UTC)
+    return t.astimezone(UTC)
 
 
 def fmt_time(value: str | datetime) -> str:
     """UTC と JST を併記する（GitHub は UTC、ワークフローのログは JST のため）。"""
-    t = parse_time(value) if isinstance(value, str) else value
+    t = (parse_time(value) if isinstance(value, str) else value).astimezone(UTC)
     return f"{t:%Y-%m-%d %H:%M:%S} UTC（JST {t.astimezone(_JST):%m-%d %H:%M}）"
 
 
@@ -293,7 +314,9 @@ def main() -> int:
     )
     p.add_argument("--sha", help="確認するコミット（既定: ローカルの HEAD）")
     p.add_argument(
-        "--since", help="push 時刻（ISO 8601, UTC）。Lint の push ランが無いときに使う"
+        "--since",
+        type=parse_arg_time,
+        help="push 時刻（ISO 8601。時差の無い値は UTC とみなす）。Lint の push ランが無いときに使う",
     )
     p.add_argument(
         "--timeout",
@@ -355,16 +378,12 @@ def main() -> int:
         )
         return status
 
-    since_str = pushed_at or args.since
-    if not since_str:
+    since = parse_time(pushed_at) if pushed_at else args.since
+    if since is None:
         print(
             "\n障害チェック: **push 時刻が分からない**（`--since` で push 時刻を指定して再実行する）"
         )
         return 3
-    since = parse_time(
-        since_str if since_str.endswith(("Z", "+00:00")) else since_str + "Z"
-    )
-
     try:
         run = find_outage_run(repo, sha, since, args)
     except WaitTimeoutError as e:
