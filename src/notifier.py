@@ -78,6 +78,25 @@ def _cut_to_weight(text: str, budget: int) -> str:
     return "".join(result)
 
 
+_ELLIPSIS_WEIGHT = _plain_weighted_length(_ELLIPSIS)
+
+
+def _fit_with_ellipsis(text: str, budget: int) -> str:
+    """重み付き文字数が budget 以下になるよう text を切り、末尾に省略記号を付ける
+
+    _cut_to_weight は URL も 1 文字ずつ数えるが、weighted_length（X）は URL を長さに
+    よらず 23 文字と数える。短い URL や途中で切れた URL を含むと切った結果が budget を
+    超えうるので、weighted_length で確かめ、超えていれば切る量を増やす。
+    budget が省略記号より小さいときは省略記号だけを返す（その場合は budget を超える）。
+    """
+    cut_budget = max(budget - _ELLIPSIS_WEIGHT, 0)
+    while True:
+        fitted = _cut_to_weight(text, cut_budget).rstrip() + _ELLIPSIS
+        if cut_budget == 0 or weighted_length(fitted) <= budget:
+            return fitted
+        cut_budget -= 1
+
+
 class XNotifier:
     """X（Twitter）通知クラス"""
 
@@ -191,6 +210,9 @@ class XNotifier:
     ) -> str:
         """ヘッダー・タイトル行・固定行（日時・地域・URL）からメッセージを組み立てる
 
+        280 文字（重み付き）を超える場合はタイトルだけを切り詰め、
+        ヘッダーや末尾の「詳細: URL」行は必ず残す。
+
         Args:
             outage: 障害情報
             status: ヘッダーとタイトル行の決定に使うステータス
@@ -198,9 +220,9 @@ class XNotifier:
             include_date: 「日時:」行を含めるか（新規障害のみ）
 
         Returns:
-            フォーマットされたメッセージ
+            280 文字以内に収まったメッセージ
         """
-        header, title_line_format = self._header_and_title_format(
+        header, title_suffix = self._header_and_title_suffix(
             status=status, default_header=default_header
         )
 
@@ -211,78 +233,55 @@ class XNotifier:
             fixed_lines.append(f"地域: {outage.area}")
         fixed_lines.append(f"詳細: {outage.url}")
 
-        return self._compose_message(
-            header=header,
-            title=outage.title,
-            title_line_format=title_line_format,
-            fixed_lines=fixed_lines,
-        )
-
-    @staticmethod
-    def _header_and_title_format(status: str, default_header: str) -> tuple[str, str]:
-        """ステータスに応じたヘッダーとタイトル行の書式を返す
-
-        Args:
-            status: 障害のステータス（空文字は「ステータス表記なし」）
-            default_header: 解決系ステータス以外で使うヘッダー
-
-        Returns:
-            (ヘッダー, タイトル行の書式) のタプル。書式は ``{title}`` を含む
-        """
-        if status in _RESOLUTION_STATUSES:
-            return f"【としまテレビ {status}情報】", f"{{title}} が{status}しました"
-        if status:
-            return default_header, f"{{title}}（{status}）"
-        return default_header, "{title}"
-
-    def _compose_message(
-        self,
-        header: str,
-        title: str,
-        title_line_format: str,
-        fixed_lines: list[str],
-    ) -> str:
-        """ヘッダー・タイトル行・固定行からメッセージを組み立てる
-
-        280 文字（重み付き）を超える場合はタイトルだけを切り詰め、
-        ヘッダーや末尾の「詳細: URL」行は必ず残す。
-
-        Args:
-            header: 1 行目のヘッダー
-            title: 障害タイトル（切り詰め対象）
-            title_line_format: タイトル行の書式。``{title}`` を含む
-            fixed_lines: タイトル行の後ろに続く固定行（日時・地域・URL）
-
-        Returns:
-            280 文字以内に収まったメッセージ
-        """
-
         def build(fitted_title: str) -> str:
-            lines = [header, title_line_format.format(title=fitted_title), *fixed_lines]
-            return "\n".join(lines)
+            return "\n".join([header, fitted_title + title_suffix, *fixed_lines])
 
-        message = build(title)
+        message = build(outage.title)
         if weighted_length(message) <= self.MAX_TWEET_LENGTH:
             return message
 
         # タイトル以外の部分（タイトルを空にしたメッセージ）が占める文字数を差し引き、
         # タイトルに使える残りを求める
         available = self.MAX_TWEET_LENGTH - weighted_length(build(""))
-        title_budget = available - _plain_weighted_length(_ELLIPSIS)
-        fitted_title = _cut_to_weight(title, max(title_budget, 0)).rstrip() + _ELLIPSIS
+        fitted_title = _fit_with_ellipsis(outage.title, available)
         logger.warning(
-            f"タイトルを切り詰めました: {weighted_length(title)} -> "
+            f"タイトルを切り詰めました: {weighted_length(outage.title)} -> "
             f"{weighted_length(fitted_title)} 文字（重み付き）"
         )
 
         # 固定行だけで上限を超える異常時の最終防衛線
         return self._truncate_message(build(fitted_title))
 
+    @staticmethod
+    def _header_and_title_suffix(status: str, default_header: str) -> tuple[str, str]:
+        """ステータスに応じたヘッダーと、タイトルの後ろに付ける文字列を返す
+
+        ステータスはサイト由来の任意の文字列なので、str.format の書式には埋め込まない
+        （``{`` や ``}`` を含むと書式として解釈され、例外や誤った出力になる）。
+
+        Args:
+            status: 障害のステータス（空文字は「ステータス表記なし」）
+            default_header: 解決系ステータス以外で使うヘッダー
+
+        Returns:
+            (ヘッダー, タイトルの後ろに付ける文字列) のタプル
+        """
+        if status in _RESOLUTION_STATUSES:
+            return f"【としまテレビ {status}情報】", f" が{status}しました"
+        if status:
+            return default_header, f"（{status}）"
+        return default_header, ""
+
     def _truncate_message(self, message: str) -> str:
         """メッセージを最大文字数（重み付き）に切り詰め
 
-        通常は _compose_message がタイトルを切り詰めるため、ここに到達するのは
-        固定行だけで上限を超えるような異常時のみ。
+        通常は _format_message がタイトルを切り詰めるため、ここに到達するのは
+        固定行だけで上限を超えるような異常時のみ。メッセージは
+        ヘッダー・本文・「詳細: URL」行の 3 行以上から成る前提。
+
+        先頭行（ヘッダー）と末尾行（詳細 URL）は残し、間の行だけを切り詰める。
+        _cut_to_weight は URL を 23 文字ではなく 1 文字ずつ数えるため、メッセージ
+        全体を切ると末尾の URL の途中で切れてリンクが壊れる。
 
         Args:
             message: 元のメッセージ
@@ -293,24 +292,12 @@ class XNotifier:
         if weighted_length(message) <= self.MAX_TWEET_LENGTH:
             return message
 
-        ellipsis_weight = _plain_weighted_length(_ELLIPSIS)
         lines = message.split("\n")
-        if len(lines) < 3:
-            # ヘッダー・本文・URL 行に分かれていない単純なテキストは全体を切り詰める
-            budget = self.MAX_TWEET_LENGTH - ellipsis_weight
-            truncated = _cut_to_weight(message, budget) + _ELLIPSIS
-        else:
-            # 先頭行（ヘッダー）と末尾行（詳細 URL）は残し、間の行だけを切り詰める。
-            # _cut_to_weight は URL を 23 文字ではなく 1 文字ずつ数えるため、メッセージ
-            # 全体を切ると末尾の URL の途中で切れてリンクが壊れる。
-            head, tail = lines[0], lines[-1]
-            body = "\n".join(lines[1:-1])
-            frame_weight = (
-                weighted_length(head) + weighted_length(tail) + 2
-            )  # 改行 2 つ
-            budget = self.MAX_TWEET_LENGTH - frame_weight - ellipsis_weight
-            fitted_body = _cut_to_weight(body, max(budget, 0)).rstrip() + _ELLIPSIS
-            truncated = "\n".join([head, fitted_body, tail])
+        head, tail = lines[0], lines[-1]
+        body = "\n".join(lines[1:-1])
+        frame_weight = weighted_length(head) + weighted_length(tail) + 2  # 改行 2 つ
+        fitted_body = _fit_with_ellipsis(body, self.MAX_TWEET_LENGTH - frame_weight)
+        truncated = "\n".join([head, fitted_body, tail])
         logger.warning(
             f"メッセージを切り詰めました: {weighted_length(message)} -> "
             f"{weighted_length(truncated)} 文字（重み付き）"

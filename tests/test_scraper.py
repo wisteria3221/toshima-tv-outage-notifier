@@ -278,16 +278,16 @@ class TestFetchWithRetry:
         assert "test" in result
 
     @responses_lib.activate
-    def test_returns_none_on_server_error_after_retries(self, scraper):
-        """5xx がリトライ回数分続いた場合にNoneを返すこと"""
+    def test_raises_unavailable_on_server_error_after_retries(self, scraper):
+        """5xx がリトライ回数分続いた場合に UpstreamUnavailableError を送出すること"""
         for _ in range(MAX_RETRIES):
             responses_lib.add(
                 responses_lib.GET,
                 TOSHIMA_TROUBLE_URL,
                 status=503,
             )
-        result = scraper._fetch_with_retry(TOSHIMA_TROUBLE_URL)
-        assert result is None
+        with pytest.raises(UpstreamUnavailableError):
+            scraper._fetch_with_retry(TOSHIMA_TROUBLE_URL)
         assert len(responses_lib.calls) == MAX_RETRIES
 
     @responses_lib.activate
@@ -326,24 +326,25 @@ class TestFetchWithRetry:
         no_sleep.assert_called_once()
 
     @responses_lib.activate
-    def test_persistent_429_returns_none_not_rejected(self, scraper):
-        """429 がリトライ回数分続いた場合は None（上流不通扱い）になること"""
+    def test_persistent_429_is_unavailable_not_rejected(self, scraper):
+        """429 がリトライ回数分続いた場合は上流不通扱い（拒否ではない）になること"""
         for _ in range(MAX_RETRIES):
             responses_lib.add(responses_lib.GET, TOSHIMA_TROUBLE_URL, status=429)
-        assert scraper._fetch_with_retry(TOSHIMA_TROUBLE_URL) is None
+        with pytest.raises(UpstreamUnavailableError):
+            scraper._fetch_with_retry(TOSHIMA_TROUBLE_URL)
         assert len(responses_lib.calls) == MAX_RETRIES
 
     @responses_lib.activate
-    def test_returns_none_after_all_connection_failures(self, scraper, no_sleep):
-        """接続エラーがリトライ回数分続いた場合にNoneを返すこと"""
+    def test_raises_unavailable_after_all_connection_failures(self, scraper, no_sleep):
+        """接続エラーがリトライ回数分続いた場合に UpstreamUnavailableError を送出すること"""
         for _ in range(MAX_RETRIES):
             responses_lib.add(
                 responses_lib.GET,
                 TOSHIMA_TROUBLE_URL,
                 body=requests.exceptions.ConnectionError("接続失敗"),
             )
-        result = scraper._fetch_with_retry(TOSHIMA_TROUBLE_URL)
-        assert result is None
+        with pytest.raises(UpstreamUnavailableError):
+            scraper._fetch_with_retry(TOSHIMA_TROUBLE_URL)
         assert len(responses_lib.calls) == MAX_RETRIES
         # 待機は試行間のみ（最終試行後は待たない）、指数バックオフ 1/3/9/27 秒
         waits = [c.args[0] for c in no_sleep.call_args_list]

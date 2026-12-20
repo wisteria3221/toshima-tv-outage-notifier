@@ -95,6 +95,14 @@ class TestFormatNewOutageMessage:
         assert lines[0] == "【としまテレビ 障害情報】"
         assert lines[1] == f"{sample_outage.title}（仮復旧）"
 
+    @pytest.mark.parametrize("status", ["{x}", "{", "}", "{0}", "{title}"])
+    def test_status_with_braces_is_kept_verbatim(self, notifier, sample_outage, status):
+        """ステータスに波括弧が含まれても書式として解釈されずそのまま付記されること"""
+        message = notifier._format_new_outage_message(
+            replace(sample_outage, status=status)
+        )
+        assert message.split("\n")[1] == f"{sample_outage.title}（{status}）"
+
     def test_empty_status_on_new_outage_shows_plain_title(
         self, notifier, sample_outage
     ):
@@ -166,21 +174,28 @@ class TestWeightedLength:
 class TestTruncateMessage:
     """メッセージ切り詰め（最終防衛線）のテスト"""
 
+    @staticmethod
+    def _message(body: str) -> str:
+        """ヘッダー・本文・URL 行の 3 行から成るメッセージを作る（実際の投稿と同じ形）"""
+        return "\n".join(["ヘッダー", body, "詳細: https://example.com/1"])
+
     def test_short_message_unchanged(self, notifier):
         """上限以下のメッセージは変更されないこと"""
-        short_msg = "あ" * 100
+        short_msg = self._message("あ" * 100)
         assert notifier._truncate_message(short_msg) == short_msg
 
     def test_long_japanese_message_truncated_by_weight(self, notifier):
         """日本語 150 文字（len では 280 未満）でも重み付きで上限に収まること"""
-        long_msg = "あ" * 150
+        long_msg = self._message("あ" * 150)
+        assert len(long_msg) < XNotifier.MAX_TWEET_LENGTH
         result = notifier._truncate_message(long_msg)
         assert weighted_length(result) <= XNotifier.MAX_TWEET_LENGTH
-        assert result.endswith("...")
+        assert result.split("\n")[1].endswith("...")
 
     def test_exactly_at_limit_unchanged(self, notifier):
         """重み付きでちょうど上限のメッセージは変更されないこと"""
-        exact_msg = "あ" * 140  # 140 × 2 = 280
+        frame = weighted_length(self._message(""))
+        exact_msg = self._message("a" * (XNotifier.MAX_TWEET_LENGTH - frame))
         assert weighted_length(exact_msg) == XNotifier.MAX_TWEET_LENGTH
         assert notifier._truncate_message(exact_msg) == exact_msg
 
@@ -209,7 +224,7 @@ class TestTruncateMessage:
         assert message.split("\n")[-1] == f"詳細: {outage.url}"
 
 
-class TestComposeMessageTruncation:
+class TestFormatMessageTruncation:
     """長いタイトルでも URL が残る切り詰めのテスト"""
 
     @pytest.fixture
@@ -261,6 +276,24 @@ class TestComposeMessageTruncation:
         assert len(message) < 280
         assert weighted_length(message) <= XNotifier.MAX_TWEET_LENGTH
         assert "..." in message
+
+    def test_long_title_with_short_url_fits(self, notifier, make_outage):
+        """23 文字未満の URL を含む長いタイトルでも上限に収まり、地域と URL 行が残ること
+
+        切り出しは URL も 1 文字ずつ数えるが、X は URL を長さによらず 23 文字と数える。
+        切った後の重み付き文字数で確かめないと、短い URL の分だけ上限を超える。
+        """
+        outage = make_outage(
+            "1",
+            date="2026.12.19",
+            title="詳細は http://a.jp をご覧ください " + "あ" * 150,
+            area="豊島区全域",
+        )
+        message = notifier._format_new_outage_message(outage)
+        lines = message.split("\n")
+        assert weighted_length(message) <= XNotifier.MAX_TWEET_LENGTH
+        assert "地域: 豊島区全域" in lines
+        assert lines[-1] == f"詳細: {outage.url}"
 
 
 class TestCanSendNotification:
