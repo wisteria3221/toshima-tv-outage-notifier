@@ -54,9 +54,9 @@ def parse_time(value: str) -> datetime:
     return datetime.fromisoformat(value.replace("Z", "+00:00"))
 
 
-def fmt_time(value: str) -> str:
+def fmt_time(value: str | datetime) -> str:
     """UTC と JST を併記する（GitHub は UTC、ワークフローのログは JST のため）。"""
-    t = parse_time(value)
+    t = parse_time(value) if isinstance(value, str) else value
     return f"{t:%Y-%m-%d %H:%M:%S} UTC（JST {t.astimezone(_JST):%m-%d %H:%M}）"
 
 
@@ -134,7 +134,8 @@ def check_lint(sha: str, args) -> tuple[list[dict], str | None]:
 
 def find_outage_run(repo: str, sha: str, since: datetime, args) -> dict:
     fields = "databaseId,headSha,event,status,conclusion,createdAt,url"
-    rejected: set[int] = set()
+    # 対象コミットを含まない headSha（同じ古いコミットのランが続いても compare を繰り返さない）
+    rejected: set[str] = set()
 
     def list_since() -> list[dict]:
         # 取得件数の窓が push 時刻まで届いていないと、窓の端のランを「初回」と取り違える。
@@ -155,16 +156,14 @@ def find_outage_run(repo: str, sha: str, since: datetime, args) -> dict:
         runs = list_since()
         runs.sort(key=lambda r: r["createdAt"])
         for r in runs:
-            if r["databaseId"] in rejected:
+            if r["headSha"] in rejected:
                 continue
             if contains_commit(repo, r["headSha"], sha):
                 return r
-            rejected.add(r["databaseId"])
+            rejected.add(r["headSha"])
         return None
 
-    log(
-        f"{fmt_time(since.isoformat().replace('+00:00', 'Z'))} 以降の障害チェックを待っています"
-    )
+    log(f"{fmt_time(since)} 以降の障害チェックを待っています")
     run = wait_for(fetch, bool, args.timeout, args.poll, "push 後初回の障害チェック")
     run_id = str(run["databaseId"])
     log(f"ラン {run_id} を見つけました。完了を待っています")

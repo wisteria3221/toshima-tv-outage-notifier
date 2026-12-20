@@ -402,13 +402,17 @@ def _extended_data(
     """
     headers: dict[str, str] = dict((current or {}).get("headers") or {})
     body = (current or {}).get("body") or ""
-    for name in getattr(args, "remove_header", None) or []:
+
+    def drop_header(name: str) -> None:
+        # HTTP ヘッダー名は大文字小文字を区別しないので、表記違いの既存キーも消す
         for existing in [k for k in headers if k.lower() == name.lower()]:
             del headers[existing]
+
+    for name in getattr(args, "remove_header", None) or []:
+        drop_header(name)
     for text in getattr(args, "header", None) or []:
         name, value = _parse_header(text)
-        for existing in [k for k in headers if k.lower() == name.lower()]:
-            del headers[existing]
+        drop_header(name)
         headers[name] = value
     if getattr(args, "body", None) is not None:
         body = args.body
