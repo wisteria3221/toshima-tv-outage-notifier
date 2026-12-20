@@ -37,14 +37,15 @@ _CLOSE_BRACKET = "[）)]"
 # find_all(href=...) は re.search 意味で照合するため、グループ追加は照合結果を変えない。
 _RE_DETAIL_ID = re.compile(r"/trouble/detail/(\d+)")
 
-# 日付抽出（YYYY.MM.DD形式）
-_RE_DATE = re.compile(r"(\d{4}\.\d{2}\.\d{2})")
+# 日付（YYYY.MM.DD形式）。日付抽出とステータス抽出で共有する
+_DATE_PATTERN = r"\d{4}\.\d{2}\.\d{2}"
+_RE_DATE = re.compile(rf"({_DATE_PATTERN})")
 
 # ステータス抽出（テキスト先頭の日付直後に続く括弧内テキストのみ）
 # 先頭に固定しないと、タイトル途中の括弧（例「サービス停波（STB）について」）を
 # ステータスとして誤認する。実サイトではステータスは常に日付直後に置かれている。
 _RE_STATUS = re.compile(
-    rf"^\s*(?:\d{{4}}\.\d{{2}}\.\d{{2}})?\s*{_OPEN_BRACKET}([^）)]+){_CLOSE_BRACKET}"
+    rf"^\s*(?:{_DATE_PATTERN})?\s*{_OPEN_BRACKET}([^）)]+){_CLOSE_BRACKET}"
 )
 
 # ステータスが地域情報でないことを確認する否定判定用
@@ -135,23 +136,16 @@ class ToshimaScraper:
             )
 
             # 1 ページ目すら取れない = 上流サイトに到達できない状態。
-            # 空リスト（= パース結果が空）とは区別するため例外で通知し、
-            # 4xx（UpstreamRejectedError）もそのまま呼び出し側へ伝える。
+            # 空リスト（= パース結果が空）とは区別するため、不通も 4xx も例外のまま
+            # 呼び出し側へ伝える。
             # 2 ページ目以降は「ページが存在しない」404 が正常系としてありうるので、
             # 4xx も不通も取得済みの結果を返して打ち切る（実行全体は失敗にしない）。
             try:
                 html = self._fetch_with_retry(url)
-            except UpstreamRejectedError as e:
+            except (UpstreamRejectedError, UpstreamUnavailableError) as e:
                 if page == 1:
                     raise
-                logger.warning(f"ページ {page} が拒否されたため打ち切ります: {e}")
-                break
-            if html is None:
-                if page == 1:
-                    raise UpstreamUnavailableError(
-                        f"障害情報ページを取得できません: {url}"
-                    )
-                logger.warning(f"ページ {page} の取得に失敗しました")
+                logger.warning(f"ページ {page} を取得できないため打ち切ります: {e}")
                 break
 
             outages = self._parse_list_page(html)
@@ -164,7 +158,7 @@ class ToshimaScraper:
 
         return all_outages
 
-    def _fetch_with_retry(self, url: str) -> str | None:
+    def _fetch_with_retry(self, url: str) -> str:
         """リトライ付きでページを取得
 
         接続エラー・タイムアウト・5xx・408/429 は一時的な要因とみなして指数バックオフで
@@ -174,10 +168,11 @@ class ToshimaScraper:
             url: 取得するURL
 
         Returns:
-            HTMLコンテンツ、リトライを使い切った場合はNone
+            HTMLコンテンツ
 
         Raises:
             UpstreamRejectedError: 408/429 以外の 4xx 応答を受けた場合（リトライしない）
+            UpstreamUnavailableError: リトライを使い切っても取得できなかった場合
         """
         for attempt in range(MAX_RETRIES):
             try:
@@ -197,7 +192,9 @@ class ToshimaScraper:
             except requests.RequestException as e:
                 if attempt == MAX_RETRIES - 1:
                     logger.error(f"URL取得失敗 (最終試行): {url} - {e}")
-                    return None
+                    raise UpstreamUnavailableError(
+                        f"障害情報ページを取得できません: {url}"
+                    ) from e
 
                 wait_time = BACKOFF_FACTOR**attempt
                 logger.warning(
@@ -205,7 +202,8 @@ class ToshimaScraper:
                 )
                 time.sleep(wait_time)
 
-        return None
+        # MAX_RETRIES >= 1 なら最終試行で必ず return か raise しているので到達しない
+        raise UpstreamUnavailableError(f"障害情報ページを取得できません: {url}")
 
     @staticmethod
     def _apply_fallback_encoding(response: requests.Response) -> None:

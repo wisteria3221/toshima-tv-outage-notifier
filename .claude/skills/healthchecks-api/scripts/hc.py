@@ -436,11 +436,11 @@ def cmd_checks_update(args: argparse.Namespace) -> int:
     return EXIT_OK
 
 
-def cmd_checks_pause(args: argparse.Namespace) -> int:
+def _pause_or_resume(args: argparse.Namespace, action: str) -> int:
     key = _require_api_key(args)
     result = request(
         "POST",
-        _api_url(args, f"checks/{args.uuid}/pause"),
+        _api_url(args, f"checks/{args.uuid}/{action}"),
         api_key=key,
         body={},
         dry_run=args.dry_run,
@@ -448,20 +448,14 @@ def cmd_checks_pause(args: argparse.Namespace) -> int:
     if result:
         _emit(result[1], status=result[0])
     return EXIT_OK
+
+
+def cmd_checks_pause(args: argparse.Namespace) -> int:
+    return _pause_or_resume(args, "pause")
 
 
 def cmd_checks_resume(args: argparse.Namespace) -> int:
-    key = _require_api_key(args)
-    result = request(
-        "POST",
-        _api_url(args, f"checks/{args.uuid}/resume"),
-        api_key=key,
-        body={},
-        dry_run=args.dry_run,
-    )
-    if result:
-        _emit(result[1], status=result[0])
-    return EXIT_OK
+    return _pause_or_resume(args, "resume")
 
 
 def cmd_checks_delete(args: argparse.Namespace) -> int:

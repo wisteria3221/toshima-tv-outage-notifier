@@ -180,12 +180,14 @@ def _archive_outages(
 
     success_count = 0
     failure_count = 0
-    archiver: WaybackArchiver | None = None
+    # 認証情報が無く無効な archiver だったか（要求を送らないので試行 0 件として扱う）
+    disabled = False
     try:
         with WaybackArchiver() as archiver:
             if not archiver.enabled:
                 # 認証情報なしの警告は生成時に 1 回出ている。試行 0 件として扱い、
                 # 件数サマリは出さない
+                disabled = True
                 return 0, 0
             deadline = monotonic() + WAYBACK_RUN_BUDGET
             for index, item in enumerate(targets):
@@ -218,7 +220,7 @@ def _archive_outages(
     except Exception:
         # archiver の生成やセッションの後始末で例外が出た場合
         logger.exception("魚拓の処理で予期しない例外が発生しました")
-        if archiver is not None and not archiver.enabled:
+        if disabled:
             # 無効な archiver は要求を送っていないので、後始末の例外でも試行 0 件のまま
             return 0, 0
         # まだ成功していない件をすべて失敗として数える

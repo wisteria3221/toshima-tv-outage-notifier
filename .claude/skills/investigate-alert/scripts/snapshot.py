@@ -11,6 +11,7 @@ cron-job.org の API は既定で 1 日 100 リクエストまで。このスク
 from __future__ import annotations
 
 import argparse
+import functools
 import json
 import re
 import subprocess
@@ -56,16 +57,22 @@ def parse_time(value: str) -> datetime:
 
 def parse_arg_time(value: str) -> datetime:
     """引数の時刻を読む。時差の無い値はユーザーの感覚に合わせて JST とみなす。"""
-    t = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    t = parse_time(value)
     return (t if t.tzinfo else t.replace(tzinfo=_JST)).astimezone(UTC)
+
+
+class CommandError(RuntimeError):
+    """コマンドの失敗。メッセージは出力の末尾行だけにし、全文は output に持つ。"""
+
+    def __init__(self, output: str) -> None:
+        super().__init__(output.strip().splitlines()[-1:] or ["失敗"])
+        self.output = output
 
 
 def run(cmd: list[str]) -> str:
     result = subprocess.run(cmd, capture_output=True, text=True)
     if result.returncode != 0:
-        raise RuntimeError(
-            (result.stderr or result.stdout).strip().splitlines()[-1:] or ["失敗"]
-        )
+        raise CommandError(result.stderr or result.stdout)
     return result.stdout
 
 
@@ -115,32 +122,39 @@ def list_runs(workflow: str, since: datetime, until: datetime) -> list[dict]:
     return runs
 
 
+# 終了したランのジョブとログは変わらない。--scan-logs では失敗ランの要約と全ランの走査が
+# 同じランを見るので、取り直さないよう覚えておく（呼び出し側は結果を書き換えないこと）
+@functools.cache
 def run_jobs(run_id: int) -> list[dict]:
     return gh_api(f"repos/{{owner}}/{{repo}}/actions/runs/{run_id}/jobs")["jobs"]
 
 
 # gh 2.107.0 以降はエスケープシーケンス（ログの色付けなど）を含む応答の出力を拒否するので、
-# 明示的に許可する。フラグを知らない旧版の gh では付けずに取り直す。
+# 明示的に許可する。フラグを知らない旧版の gh では付けずに取り直し、以降は付けない。
 _ANSI_ESCAPE = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]")
+_gh_allows_escape_flag = True
 
 
+@functools.cache
 def job_log(job_id: int) -> str:
+    global _gh_allows_escape_flag
     cmd = ["gh", "api", f"repos/{{owner}}/{{repo}}/actions/jobs/{job_id}/logs"]
-    # run() の例外は stderr の末尾 1 行しか持たず、旧版の "unknown flag" は先頭行に出る
-    # （末尾は使い方の表示）ので、ここでは stderr 全体を見て判定する
-    result = subprocess.run(
-        [*cmd, "--allow-escape-sequences"], capture_output=True, text=True
-    )
-    if result.returncode == 0:
-        text = result.stdout
-    elif "unknown flag" in result.stderr:
+    if _gh_allows_escape_flag:
+        try:
+            text = run([*cmd, "--allow-escape-sequences"])
+        except CommandError as e:
+            # gh は「unknown flag」を先頭行に出し、その後に使い方を続ける。例外のメッセージ
+            # （末尾行）には残らないので、出力の全文で判定する
+            if "unknown flag" not in e.output:
+                raise
+            _gh_allows_escape_flag = False
+    if not _gh_allows_escape_flag:
         text = run(cmd)
-    else:
-        raise RuntimeError(
-            (result.stderr or result.stdout).strip().splitlines()[-1:] or ["失敗"]
-        )
+    # スクリプト本文のエコーは [36;1m で色付けされている。色付けの制御文字を取り除くと
+    # 見分けられなくなるので、先に行ごと除く
+    lines = [line for line in text.splitlines() if "[36;1m" not in line]
     # 色付けの制御文字が残ると、行頭の ##[error] などとの照合がずれるので取り除く
-    return _ANSI_ESCAPE.sub("", text)
+    return _ANSI_ESCAPE.sub("", "\n".join(lines))
 
 
 def truncation_note(times: list[datetime], since: datetime, source: str) -> None:
@@ -195,7 +209,12 @@ def actions_section(since: datetime, until: datetime) -> dict:
                 f"- ラン {r['databaseId']}（{fmt(parse_time(r['createdAt']))}、{r['conclusion']}、"
                 f"headSha `{r['headSha'][:7]}`）"
             )
-            jobs = run_jobs(r["databaseId"])
+            try:
+                jobs = run_jobs(r["databaseId"])
+            except RuntimeError as e:
+                # 1 件の取得失敗で Actions の節全体（とログの走査）を失わないよう次のランへ
+                print(f"    - ジョブを取得できず: {e}")
+                continue
             if not jobs:
                 # ジョブが 1 つも起動していない。checker も Healthchecks への報告も動いていないので
                 # ping が途絶え、続けば Healthchecks が down になる
@@ -216,8 +235,6 @@ def actions_section(since: datetime, until: datetime) -> dict:
                 )
                 lines = []
                 for raw in log.splitlines():
-                    if "[36;1m" in raw:  # スクリプト本文のエコーは除く
-                        continue
                     if m := _ERROR_LINE.search(raw):
                         lines.append(next(g for g in m.groups()[1:] if g))
                 for line in lines[-5:]:
@@ -282,8 +299,6 @@ def _scan_one(r: dict) -> dict:
             out["exit"] = out["commit"] = "ジョブが起動していない"
         for job in jobs:
             for raw in job_log(job["id"]).splitlines():
-                if "[36;1m" in raw:  # スクリプト本文のエコーは除く
-                    continue
                 if m := _ENV_LINE.search(raw):
                     key = "exit" if m[1] == "EXIT_CODE" else "commit"
                     out[key] = m[2].strip() or "（空）"
@@ -458,12 +473,11 @@ def cronjob_section(since: datetime, until: datetime) -> None:
     entries = [
         h for h in history if since <= datetime.fromtimestamp(h["date"], UTC) <= until
     ]
-    if history and min(h["date"] for h in history) > since.timestamp():
-        truncation_note(
-            [datetime.fromtimestamp(h["date"], UTC) for h in history],
-            since,
-            "cron-job.org の履歴",
-        )
+    truncation_note(
+        [datetime.fromtimestamp(h["date"], UTC) for h in history],
+        since,
+        "cron-job.org の履歴",
+    )
     ok = [
         h
         for h in entries
