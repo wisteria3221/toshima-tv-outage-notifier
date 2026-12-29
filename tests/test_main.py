@@ -549,8 +549,9 @@ class TestArchiveIntegration:
     ):
         """魚拓を取る前に通知済みの状態を保存しておくこと
 
-        魚拓は 1 件あたり最大数分かかる。その間にランナーが落ちても、投稿済みの
-        マークとカウンタが保存されていれば次回二重投稿にならない。
+        魚拓は 1 件あたり最大数分かかる。その間に例外・キャンセル・時間切れで
+        終わっても、投稿済みのマークとカウンタが保存されていれば（ワークフローが
+        コミットするので）次回二重投稿にならない。ランナー自体が落ちた場合は守れない。
         """
         fetch.return_value = [sample_outage]
         mocker.patch("src.main.XNotifier._post_tweet", return_value=True)

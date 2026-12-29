@@ -52,13 +52,28 @@ def fmt(t: datetime) -> str:
 
 
 def parse_time(value: str) -> datetime:
-    return datetime.fromisoformat(value.replace("Z", "+00:00"))
+    """API の時刻（末尾 Z や +00:00 付き）を読む。Python 3.11 以降は Z をそのまま読める。"""
+    return datetime.fromisoformat(value)
 
 
 def parse_arg_time(value: str) -> datetime:
-    """引数の時刻を読む。時差の無い値はユーザーの感覚に合わせて JST とみなす。"""
-    t = parse_time(value)
-    return (t if t.tzinfo else t.replace(tzinfo=_JST)).astimezone(UTC)
+    """引数の時刻を読む（argparse の type 用）。末尾の Z は UTC、時差の無い値は ユーザーの感覚に合わせて JST とみなす。
+
+    日付だけの値（2026-12-19Z など）は fromisoformat が Z を読めないので、Z を外してから読む。
+    """
+    try:
+        t = datetime.fromisoformat(value.removesuffix("Z"))
+    except ValueError:
+        raise argparse.ArgumentTypeError(
+            f"ISO 8601 の時刻として読めない: {value}"
+        ) from None
+    if value.endswith("Z"):
+        if t.tzinfo:
+            raise argparse.ArgumentTypeError(f"時差と Z が両方ある: {value}")
+        t = t.replace(tzinfo=UTC)
+    elif t.tzinfo is None:
+        t = t.replace(tzinfo=_JST)
+    return t.astimezone(UTC)
 
 
 class CommandError(RuntimeError):
@@ -509,9 +524,15 @@ def main() -> int:
     p.add_argument(
         "--from",
         dest="start",
+        type=parse_arg_time,
         help="調べる期間の始め（ISO 8601。時差の無い値は JST とみなす）",
     )
-    p.add_argument("--to", dest="end", help="調べる期間の終わり（既定: 現在）")
+    p.add_argument(
+        "--to",
+        dest="end",
+        type=parse_arg_time,
+        help="調べる期間の終わり（既定: 現在。時差の無い値は JST とみなす）",
+    )
     p.add_argument(
         "--hc-check",
         help="Healthchecks のチェック（uuid か名前。既定: 名前に toshima を含むもの）",
@@ -529,12 +550,8 @@ def main() -> int:
     args = p.parse_args()
 
     now = datetime.now(UTC)
-    until = parse_arg_time(args.end) if args.end else now
-    since = (
-        parse_arg_time(args.start)
-        if args.start
-        else until - timedelta(hours=args.hours)
-    )
+    until = args.end or now
+    since = args.start or until - timedelta(hours=args.hours)
     print(f"# 稼働状況（{fmt(since)} 〜 {fmt(until)}）\n")
     runs: list[dict] = []
     try:
