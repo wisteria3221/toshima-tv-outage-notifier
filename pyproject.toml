@@ -6,7 +6,7 @@ dependencies = [
     "requests>=2.34.2",
     "beautifulsoup4>=4.15.0",
     "tweepy>=4.17.0",
-    "python-dotenv>=1.2.4",
+    "python-dotenv>=1.2.5",
 ]
 
 [project.optional-dependencies]
